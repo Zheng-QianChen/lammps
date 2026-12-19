@@ -1275,6 +1275,8 @@
 /fix_wall_srd.h
 /fix_widom.cpp
 /fix_widom.h
+/mc_local_eval.cpp
+/mc_local_eval.h
 /geturl.cpp
 /geturl.h
 /gpu_extra.h

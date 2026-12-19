@@ -32,6 +32,7 @@
 #include "group.h"
 #include "improper.h"
 #include "kspace.h"
+#include "mc_local_eval.h"
 #include "memory.h"
 #include "modify.h"
 #include "neighbor.h"
@@ -56,7 +57,8 @@ FixAtomSwap::FixAtomSwap(LAMMPS *lmp, int narg, char **arg) :
     Fix(lmp, narg, arg), region(nullptr), idregion(nullptr), type_list(nullptr), mu(nullptr),
     qtype(nullptr), mtype(nullptr), sqrt_mass_ratio(nullptr), local_swap_iatom_list(nullptr),
     local_swap_jatom_list(nullptr), local_swap_atom_list(nullptr), random_equal(nullptr),
-    random_unequal(nullptr), c_pe(nullptr), imgobjs(nullptr), imgparms(nullptr)
+    random_unequal(nullptr), c_pe(nullptr), local_eval(nullptr), local_eval_flag(0),
+    imgobjs(nullptr), imgparms(nullptr)
 {
   if (narg < 10) utils::missing_cmd_args(FLERR, "fix atom/swap", error);
 
@@ -145,6 +147,7 @@ FixAtomSwap::~FixAtomSwap()
   memory->destroy(local_swap_iatom_list);
   memory->destroy(local_swap_jatom_list);
   delete[] idregion;
+  delete local_eval;
   delete random_equal;
   delete random_unequal;
   memory->destroy(imgobjs);
@@ -161,6 +164,8 @@ void FixAtomSwap::options(int narg, char **arg)
 
   ke_flag = 1;
   semi_grand_flag = 0;
+  local_eval_flag = 0;
+  local_eval_pair_file.clear();
   nswaptypes = 0;
   nmutypes = 0;
 
@@ -200,6 +205,14 @@ void FixAtomSwap::options(int narg, char **arg)
         mu[nmutypes] = utils::numeric(FLERR, arg[iarg], false, lmp);
         iarg++;
       }
+    } else if (strcmp(arg[iarg], "local_eval") == 0) {
+      if (iarg + 2 > narg) utils::missing_cmd_args(FLERR, "fix atom/swap local_eval", error);
+      local_eval_flag = utils::logical(FLERR, arg[iarg + 1], false, lmp);
+      iarg += 2;
+    } else if (strcmp(arg[iarg], "pair_file") == 0) {
+      if (iarg + 2 > narg) utils::missing_cmd_args(FLERR, "fix atom/swap pair_file", error);
+      local_eval_pair_file = arg[iarg + 1];
+      iarg += 2;
     } else
       error->all(FLERR, "Illegal fix atom/swap command");
   }
@@ -231,6 +244,12 @@ int FixAtomSwap::setmask()
 
 void FixAtomSwap::init()
 {
+  if (!local_eval_flag && !local_eval_pair_file.empty())
+    error->all(FLERR, Error::NOLASTLINE,
+               "Fix atom/swap pair_file keyword requires local_eval yes");
+  if (local_eval_flag && (atom->rmass != nullptr))
+    error->all(FLERR, Error::NOLASTLINE,
+               "Fix atom/swap local_eval PoC does not support per-atom rmass");
   if ((atom->mass != nullptr) && (atom->rmass != nullptr) && (comm->me == 0))
     error->warning(FLERR, "Fix atom/swap will use per-atom masses for velocity rescaling");
 
@@ -392,6 +411,13 @@ void FixAtomSwap::init()
       for (int ktype = 1; ktype <= atom->ntypes; ktype++)
         if (cutsq[type_list[iswaptype]][ktype] != cutsq[type_list[jswaptype]][ktype])
           unequal_cutoffs = true;
+
+  delete local_eval;
+  local_eval = nullptr;
+  if (local_eval_flag) {
+    local_eval = new MCLocalEval(lmp, local_eval_pair_file);
+    local_eval->init();
+  }
 }
 
 /* ----------------------------------------------------------------------
@@ -408,23 +434,23 @@ void FixAtomSwap::pre_exchange()
 
   // ensure current system is ready to compute energy
 
-  if (domain->triclinic) domain->x2lamda(atom->nlocal);
-  domain->pbc();
-  if (domain->box_change) {
-    domain->reset_box();
-    comm->setup();
-    if (neighbor->style) neighbor->setup_bins();
+  if (local_eval) {
+    domain->pbc();
+  } else {
+    if (domain->triclinic) domain->x2lamda(atom->nlocal);
+    domain->pbc();
+    if (domain->box_change) {
+      domain->reset_box();
+      comm->setup();
+      if (neighbor->style) neighbor->setup_bins();
+    }
+    comm->exchange();
+    comm->borders();
+    if (domain->triclinic) domain->lamda2x(atom->nlocal + atom->nghost);
+    if (modify->has_fixes(FixConst::PRE_NEIGHBOR)) modify->pre_neighbor();
+    neighbor->build(1);
+    energy_stored = energy_full();
   }
-  comm->exchange();
-  comm->borders();
-  if (domain->triclinic) domain->lamda2x(atom->nlocal + atom->nghost);
-  if (modify->has_fixes(FixConst::PRE_NEIGHBOR)) modify->pre_neighbor();
-  neighbor->build(1);
-
-  // energy_stored = energy of current state
-  // will be updated after accepted swaps
-
-  energy_stored = energy_full();
 
   // attempt Ncycle atom swaps
 
@@ -471,13 +497,9 @@ int FixAtomSwap::attempt_semi_grand()
 {
   if (nswap == 0) return 0;
 
-  // pre-swap energy
-
-  double energy_before = energy_stored;
-
   // pick a random atom and perform swap
 
-  int itype, jtype, jswaptype;
+  int itype = 0, jtype = 0, jswaptype = 0;
   int i = pick_semi_grand_atom();
   if (i >= 0) {
     jswaptype = static_cast<int>(nswaptypes * random_unequal->uniform());
@@ -487,8 +509,24 @@ int FixAtomSwap::attempt_semi_grand()
       jswaptype = static_cast<int>(nswaptypes * random_unequal->uniform());
       jtype = type_list[jswaptype];
     }
+    if (local_eval) {
+      const double dE = local_eval->delta_modify(i, jtype, atom->q_flag ? atom->q[i] : 0.0);
+      if (!std::isfinite(dE)) error->all(FLERR, "Fix atom/swap local_eval produced non-finite dE");
+      if (random_unequal->uniform() < exp(beta * (-dE + mu[jtype] - mu[itype]))) {
+        atom->type[i] = jtype;
+        update_semi_grand_atoms_list();
+        if (ke_flag)
+          for (int d = 0; d < 3; ++d) atom->v[i][d] *= sqrt_mass_ratio[itype][jtype];
+        if (vizsteps > 0) vizatoms[atom->tag[i]] = std::make_pair(vizsteps, itype);
+        return 1;
+      }
+      return 0;
+    }
     atom->type[i] = jtype;
   }
+  if (local_eval) return 0;
+
+  double energy_before = energy_stored;
 
   // if unequal_cutoffs, call comm->borders() and rebuild neighbor list
   // else communicate ghost atoms
@@ -556,10 +594,6 @@ int FixAtomSwap::attempt_swap()
 {
   if ((niswap == 0) || (njswap == 0)) return 0;
 
-  // pre-swap energy
-
-  double energy_before = energy_stored;
-
   // pick a random pair of atoms
   // swap their properties
 
@@ -567,6 +601,33 @@ int FixAtomSwap::attempt_swap()
   int j = pick_j_swap_atom();
   int itype = type_list[0];
   int jtype = type_list[1];
+
+  if (local_eval) {
+    if ((i < 0) || (j < 0)) return 0;
+    const double dE = local_eval->delta_swap2(i, j, jtype, itype,
+                                              atom->q_flag ? qtype[1] : 0.0,
+                                              atom->q_flag ? qtype[0] : 0.0);
+    if (!std::isfinite(dE)) error->all(FLERR, "Fix atom/swap local_eval produced non-finite dE");
+    if (random_equal->uniform() < exp(beta * (-dE))) {
+      atom->type[i] = jtype;
+      atom->type[j] = itype;
+      if (atom->q_flag) { atom->q[i] = qtype[1]; atom->q[j] = qtype[0]; }
+      update_swap_atoms_list();
+      if (ke_flag)
+        for (int d = 0; d < 3; ++d) {
+          atom->v[i][d] *= sqrt_mass_ratio[itype][jtype];
+          atom->v[j][d] *= sqrt_mass_ratio[jtype][itype];
+        }
+      if (vizsteps > 0) {
+        vizatoms[atom->tag[i]] = std::make_pair(vizsteps, itype);
+        vizatoms[atom->tag[j]] = std::make_pair(vizsteps, jtype);
+      }
+      return 1;
+    }
+    return 0;
+  }
+
+  double energy_before = energy_stored;
 
   if (i >= 0) {
     atom->type[i] = jtype;

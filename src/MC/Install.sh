@@ -66,5 +66,7 @@ action fix_tfmc.cpp
 action fix_tfmc.h
 action fix_widom.cpp
 action fix_widom.h
+action mc_local_eval.cpp
+action mc_local_eval.h
 action pair_dsmc.cpp
 action pair_dsmc.h

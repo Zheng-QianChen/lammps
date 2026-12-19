@@ -83,6 +83,9 @@ class FixAtomSwap : public Fix {
   class RanPark *random_unequal;
 
   class Compute *c_pe;
+  class MCLocalEval *local_eval;
+  int local_eval_flag;
+  std::string local_eval_pair_file;
 
   // arrays for dump image rendering
 
